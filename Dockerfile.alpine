@@ -1,0 +1,186 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
+RUN apk add --no-cache \
+      alsa-lib-dev \
+      autoconf \
+      automake \
+      build-base \
+      ca-certificates \
+      fftw-dev \
+      flac-dev \
+      git \
+      gsm-dev \
+      lame-dev \
+      libebur128-dev \
+      libid3tag-dev \
+      libmad-dev \
+      libogg-dev \
+      libopusenc-dev \
+      libpng-dev \
+      libsndfile-dev \
+      libtool \
+      libvorbis-dev \
+      opus-dev \
+      opusfile-dev \
+      pkgconf \
+      scanelf \
+      speexdsp-dev \
+      wavpack-dev \
+      zlib-dev
+
+# The release tarballs on Codeberg are not signed and their checksums are only
+# in the release notes, so the release tag is cloned and must point to the
+# commit pinned in package.yml. The clone is tried three times, since Codeberg
+# is sometimes unreachable for a few minutes.
+ARG VERSION
+ARG SOURCE_COMMIT
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+(\.[0-9]+){2,3}' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    printf '%s\n' "${SOURCE_COMMIT}" | grep -Eqx '[0-9a-f]{40}' \
+      || { echo "SOURCE_COMMIT must be a full commit id" >&2; exit 1; }; \
+    for i in 1 2 3; do \
+      git -c advice.detachedHead=false clone --quiet --depth 1 --branch "sox_ng-${VERSION}" \
+        https://codeberg.org/sox_ng/sox_ng.git /src/sox_ng && break; \
+      rm -rf /src/sox_ng; \
+      if [ "$i" -lt 3 ]; then sleep 30; fi; \
+    done; \
+    test -d /src/sox_ng/.git || { echo "cannot clone sox_ng-${VERSION}" >&2; exit 1; }; \
+    test "$(git -C /src/sox_ng rev-parse HEAD)" = "${SOURCE_COMMIT}" \
+      || { echo "tag sox_ng-${VERSION} is not commit ${SOURCE_COMMIT}" >&2; exit 1; }
+WORKDIR /src/sox_ng
+ARG JOBS
+# The git tree has no configure script, so autoreconf writes it. Every format
+# is linked into libsox_ng rather than loaded as a module. --enable-replace
+# installs sox, play, rec and soxi next to sox_ng, play_ng, rec_ng and soxi_ng,
+# as Debian and Ubuntu ship them. ALSA is the only sound driver, for play and
+# rec on hosts that pass a sound device to the container. libmagic, LADSPA
+# plugins, AMR (Apache-2.0, which cannot be combined with GPL-2.0-only code)
+# and the twolame MP2 encoder, which Alpine does not package, are left out on
+# both distros. configure drops a missing library without failing, so its
+# summary is checked, and GSM and libebur128 must come from the distro: the
+# bundled copies would need their own license files.
+RUN set -- \
+      --prefix=/usr/local \
+      --disable-static \
+      --enable-replace \
+      --with-alsa \
+      --with-ffmpeg \
+      --without-libltdl \
+      --without-magic \
+      --without-ladspa \
+      --without-ao \
+      --without-oss \
+      --without-pulseaudio \
+      --without-sndio \
+      --without-amrnb \
+      --without-amrwb \
+      --without-twolame; \
+    autoreconf -fi; \
+    ./configure "$@" | tee /tmp/configure.log; \
+    echo "configure: $*" > /tmp/configure-options; \
+    for f in flac gsm lpc10 mp1/mp2/mp3 ' id3tag' ' lame' ' mad' oggvorbis opus opusenc sndfile wavpack \
+        'dolbyb support' 'ebur128 support' 'ffmpeg support' 'png support' 'FFTW support' \
+        'speexdsp support' 'OpenMP support' 'alsa \(Linux\)' 'Play and rec symlinks'; do \
+      grep -Eq "^${f}\.+yes( |,|\$)" /tmp/configure.log \
+        || { echo "configure did not enable ${f# }" >&2; exit 1; }; \
+    done; \
+    grep -Eq '^gsm\.+yes \(external\)$' /tmp/configure.log; \
+    grep -qx '#define EXTERNAL_EBUR128 1' src/soxconfig.h; \
+    grep -Eq '^magic support\.+no$' /tmp/configure.log; \
+    grep -Eq '^Dynamic loading support\.+no$' /tmp/configure.log; \
+    make -j"${JOBS:-$(nproc)}"; \
+    make install-strip DESTDIR=/out
+
+ARG BASE_IMAGE
+# The program and the library are checked before the files only a developer
+# needs are removed. SoX_ng's COPYING holds the GPL-2.0 text; the LGPL-2.0,
+# LGPL-2.1 and BSD-3-Clause texts come from this repository. Files compiled in
+# under other terms keep their notice in a comment, which is copied out, and
+# NOTICE.sox collects the notices of the freely redistributable SoX files.
+# runtime-deps lists the so: names the program and the library need, minus
+# the library built here, plus the packages in runtime-deps.alpine.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    set -eu; \
+    usr=/out/usr/local; \
+    LD_LIBRARY_PATH="$usr/lib" "$usr/bin/sox" --version > /tmp/sox-version; \
+    grep -Fqx "sox:      SoX_ng v${VERSION}" /tmp/sox-version || { cat /tmp/sox-version >&2; exit 1; }; \
+    readelf -d "$(readlink -f "$usr/lib/libsox_ng.so")" > /tmp/libsox-dynamic; \
+    for lib in libasound libebur128 libFLAC libfftw3 libgomp libgsm libid3tag libmad libmp3lame libopusenc \
+        libopusfile libpng16 libsndfile libspeexdsp libvorbisenc libvorbisfile libwavpack; do \
+      grep -q "Shared library: \[${lib}\.so" /tmp/libsox-dynamic \
+        || { echo "libsox_ng does not link ${lib}" >&2; cat /tmp/libsox-dynamic >&2; exit 1; }; \
+    done; \
+    rm -rf "$usr/include" "$usr/lib/pkgconfig" "$usr/share/man"; \
+    rm -f "$usr"/lib/*.la "$usr/lib/libsox.so" "$usr/lib/libsox_ng.so"; \
+    for f in "$usr"/bin/*; do echo "${f##*/}"; done | LC_ALL=C sort | tr '\n' ' ' > /tmp/programs; \
+    test "$(cat /tmp/programs)" = 'play play_ng rec rec_ng sox sox_ng soxi soxi_ng ' \
+      || { cat /tmp/programs >&2; exit 1; }; \
+    meta="$usr/share/randomcontainers/sox-ng"; \
+    mkdir -p "$meta/licenses"; \
+    cp COPYING "$meta/licenses/COPYING"; \
+    cp libdolbyb/COPYING "$meta/licenses/COPYING.libdolbyb"; \
+    cp /tmp/licenses.extra/LGPL-2.0 "$meta/licenses/LGPL-2.0"; \
+    cp /tmp/licenses.extra/LGPL-2.1 "$meta/licenses/LGPL-2.1"; \
+    cp /tmp/licenses.extra/BSD-3-Clause "$meta/licenses/BSD-3-Clause"; \
+    notice() { \
+      awk -v pat="$2" '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ pat) { printf "%s", b; exit } }' \
+        "$1" > "$meta/licenses/NOTICE.$3"; \
+      test -s "$meta/licenses/NOTICE.$3" || { echo "no notice in $1" >&2; exit 1; }; \
+    }; \
+    notice lpc10/lpc10.h 'BSD 3-Clause' lpc10; \
+    notice src/mp3-mad.c 'madlld' mp3-mad; \
+    notice src/g711.c 'Permission to use, copy, modify' g711; \
+    notice src/wav-formats.h 'Zope Public License' wav-formats; \
+    notice src/fft4g.c 'Copyright Takuya OOURA' fft4g; \
+    notice src/g721.c 'Sun Microsystems' g72x; \
+    notice src/aiff.c 'Apple Computer' aiff; \
+    notice src/bend.c 'Wide Open License' bend; \
+    notice src/prc.c 'Stichting Mathematisch Centrum' prc; \
+    grep -l 'freely redistributable' src/*.[ch] | LC_ALL=C sort > /tmp/sox-files; \
+    test -s /tmp/sox-files; \
+    while read -r f; do \
+      awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ /freely redistributable/) { printf "%s", b; exit } }' \
+        "$f" > /tmp/notice; \
+      test -s /tmp/notice || { echo "no notice in $f" >&2; exit 1; }; \
+      printf '%s:\n\n' "$f"; cat /tmp/notice; echo; \
+    done < /tmp/sox-files > "$meta/licenses/NOTICE.sox"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://codeberg.org/sox_ng/sox_ng.git@${SOURCE_COMMIT}" \
+      "https://codeberg.org/sox_ng/sox_ng/src/commit/${SOURCE_COMMIT}" \
+      "https://github.com/randomcontainers/sox-ng/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "commit: ${SOURCE_COMMIT}"; \
+      cat /tmp/configure-options; \
+      sed -n '/^BUILD OPTIONS$/,/^Configure finished/p' /tmp/configure.log | sed '$d'; \
+      cat /tmp/sox-version; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive "$usr" | tr ',' '\n' | sort -u > /tmp/needed; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    test -s /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/sox-ng/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /tmp/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "sox"]
+CMD ["--help"]
