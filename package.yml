@@ -1,0 +1,211 @@
+name: sox-ng
+title: SoX_ng
+summary: Converts and edits audio with SoX_ng, the maintained fork of SoX, with effects, resampling, loudness and spectrograms for WAV, FLAC, MP3, Ogg and Opus.
+homepage: https://codeberg.org/sox_ng/sox_ng
+# SoX_ng is distributed under GPL-2.0-only; its source files are under
+# GPL-2.0-only, GPL-2.0-or-later or LGPL-2.1-or-later, except the MOD reader
+# (LGPL-2.0-or-later) and keymap.c (LGPL-2.0-only). libsox_ng also compiles in
+# libdolbyb (GPL-2.0-only), the LPC-10 codec and the libmad decoder loop from
+# madlld (BSD-3-Clause), the G.711 tables (HPND-Pbmplus) and WAV format codes
+# from mingw-w64 (ZPL-2.1). GSM and libebur128 are linked from the distro, not
+# compiled from the bundled copies. Older code under permissive notices is
+# compiled in too: the Psion ADPCM framing from CWI (HPND) and, together as
+# LicenseRef-SoX-notices, the "freely redistributable" files of Lance Norskog,
+# Guido van Rossum and other SoX contributors, Takuya Ooura's FFT, Sun's G.721
+# and G.723 code, Apple's IEEE 754 conversion and Stephan Bernsee's pitch
+# shifter. The image has copies of their notices and the README lists them.
+license: GPL-2.0-only AND GPL-2.0-or-later AND LGPL-2.0-only AND LGPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause AND HPND AND HPND-Pbmplus AND ZPL-2.1 AND LicenseRef-SoX-notices
+source-release: true
+upstream:
+  source: forgejo-tag
+  server: https://codeberg.org
+  repository: sox_ng/sox_ng
+  # Release tags look like sox_ng-14.9.0. Older release lines often get a
+  # release on the same day, and those sort below the newest line. Four-part
+  # tags such as sox_ng-14.9.0.1 are patch releases and are built too.
+  # Snapshot tags such as sox_ng-14.9.0+git20261201 do not match.
+  tag-pattern: '^sox_ng-(\d+(?:\.\d+){2,3})$'
+  version-template: '{1}'
+  versioning: loose
+  version: 14.9.0.1
+  # Codeberg's release tarballs are not signed and their checksums are only in
+  # the text of the release notes, so the build clones the tag, which is
+  # lightweight, and checks its commit.
+  git:
+    url: https://codeberg.org/sox_ng/sox_ng.git
+    tag: sox_ng-{version}
+    commit: 85cc370cd163c475171e6bb926777f1f83e2dcf5
+image:
+  entrypoint: [sox]
+  cmd: [--help]
+test:
+  - |
+    # Every program is a link to sox_ng and goes by the name it is started with.
+    for tool in sox sox_ng play play_ng rec rec_ng; do
+      # Without AUDIODRIVER, rec looks for a sound device before anything else.
+      AUDIODRIVER=alsa "$tool" --version > version.txt
+      test "$(cat version.txt)" = "$tool:      SoX_ng v$VERSION" || { cat version.txt >&2; exit 1; }
+    done
+    for tool in soxi soxi_ng; do
+      command -v "$tool" > /dev/null || { echo "missing: $tool" >&2; exit 1; }
+    done
+  - |
+    sox -h > help.txt
+    formats="$(sed -n 's/^AUDIO FILE FORMATS: //p' help.txt)"
+    for f in flac mp3 ogg opus wv gsm lpc10 sndfile caf w64 ffmpeg m4a; do
+      case " $formats " in *" $f "*) ;; *) echo "format missing: $f" >&2; cat help.txt >&2; exit 1 ;; esac
+    done
+    effects="$(sed -n 's/^EFFECTS: //p' help.txt)"
+    for e in dolbyb spectrogram speexdsp stat; do
+      case " $effects " in *" $e "*) ;; *) echo "effect missing: $e" >&2; cat help.txt >&2; exit 1 ;; esac
+    done
+    grep -qx 'AUDIO DEVICE DRIVERS: alsa' help.txt || { grep '^AUDIO DEVICE DRIVERS' help.txt >&2; exit 1; }
+    if grep -q -- '--magic' help.txt; then echo 'built with libmagic' >&2; exit 1; fi
+    sox --help-effect stat > stat-help.txt
+    grep -q 'EBU R 128' stat-help.txt || { cat stat-help.txt >&2; exit 1; }
+  - |
+    sox -n -r 48000 -c 2 -b 16 tone.wav synth 1 sine 1000
+    for pair in r:48000 c:2 s:48000 b:16; do
+      got="$(soxi -"${pair%%:*}" tone.wav)"
+      [ "$got" = "${pair#*:}" ] || { echo "soxi -${pair%%:*}: expected ${pair#*:}, got $got" >&2; exit 1; }
+    done
+    # stat prints a rough frequency estimate of the first channel.
+    freq() {
+      sox "$1" -n remix 1 stat 2> "$1.stat" || { cat "$1.stat" >&2; exit 1; }
+      got="$(sed -n 's/^Rough *frequency: *\([0-9-]*\)$/\1/p' "$1.stat")"
+      if [ -z "$got" ] || [ "$got" -lt "$2" ] || [ "$got" -gt "$3" ]; then
+        echo "$1: rough frequency $got, expected $2 to $3" >&2; cat "$1.stat" >&2; exit 1
+      fi
+    }
+    freq tone.wav 990 1010
+    # FLAC, WavPack and CAF (through libsndfile) keep the samples exactly.
+    # -D turns off dithering, which sox adds when it reduces the precision.
+    sox -D tone.wav -t s16 tone.raw
+    for ext in flac wv caf; do
+      sox -D tone.wav "tone.$ext"
+      test "$(soxi -s "tone.$ext")" = 48000 || { soxi "tone.$ext" >&2; exit 1; }
+      sox -D "tone.$ext" -t s16 "$ext.raw"
+      cmp tone.raw "$ext.raw"
+    done
+    t="$(soxi -t tone.caf)"
+    [ "$t" = caf ] || { echo "soxi -t tone.caf: expected caf, got $t" >&2; exit 1; }
+    for ext in ogg opus mp3; do
+      sox tone.wav "tone.$ext"
+      test "$(soxi -r "tone.$ext")" = 48000 || { soxi "tone.$ext" >&2; exit 1; }
+      c="$(soxi -c "tone.$ext")"
+      [ "$c" = 2 ] || { echo "soxi -c tone.$ext: expected 2, got $c" >&2; exit 1; }
+      freq "tone.$ext" 980 1020
+    done
+    # A positive -C is a constant Opus bit rate in kbit/s, a negative one variable.
+    for rate in 96 -48; do
+      sox tone.wav -C "$rate" rate.opus
+      freq rate.opus 980 1020
+    done
+    sox tone.wav -e ms-adpcm adpcm.wav
+    test "$(soxi -s adpcm.wav)" -ge 48000 || { soxi adpcm.wav >&2; exit 1; }
+    freq adpcm.wav 980 1020
+    # GSM and LPC-10 are 8 kHz mono speech codecs.
+    for ext in gsm lpc10; do
+      sox tone.wav -r 8000 -c 1 "tone.$ext"
+      sox "tone.$ext" "$ext.wav"
+      test "$(soxi -r "$ext.wav")" = 8000 || { soxi "$ext.wav" >&2; exit 1; }
+      samples="$(soxi -s "$ext.wav")"
+      [ "$samples" -ge 7800 ] && [ "$samples" -le 8400 ] || { echo "$ext: $samples samples" >&2; exit 1; }
+    done
+  - |
+    sox tone.wav speech.wav norm -1 rate 16k remix 1
+    test "$(soxi -r speech.wav)" = 16000 || { soxi speech.wav >&2; exit 1; }
+    c="$(soxi -c speech.wav)"
+    [ "$c" = 1 ] || { echo "soxi -c speech.wav: expected 1, got $c" >&2; exit 1; }
+    sox tone.wav -n spectrogram -o spectrogram.png
+    printf '\211PNG\r\n\032\n' > png-magic
+    head -c 8 spectrogram.png | cmp - png-magic
+    sox tone.wav -n dolbyb
+    sox tone.wav -n speexdsp
+    # A half-scale 1 kHz sine in one channel measures about -9 LUFS.
+    sox -n -r 48000 -c 1 -b 16 half.wav synth 3 sine 1000 vol 0.5
+    sox half.wav -n stat -e 2> loudness.txt || { cat loudness.txt >&2; exit 1; }
+    lufs="$(sed -n 's/^EBUR128 Integrated: *//p' loudness.txt)"
+    if [ -z "$lufs" ] || ! awk -v v="$lufs" 'BEGIN { exit !(v + 0 > -10 && v + 0 < -8) }'; then
+      cat loudness.txt >&2; exit 1
+    fi
+  - |
+    # ALSA's null device takes and gives samples without a sound card.
+    export AUDIODEV=null
+    play -q tone.wav stat 2> play.txt || { cat play.txt >&2; exit 1; }
+    grep -Eqx 'Samples read: +96000' play.txt || { cat play.txt >&2; exit 1; }
+    rec -q -r 8000 -c 1 -b 16 rec.wav trim 0 1 2> rec.txt || { cat rec.txt >&2; exit 1; }
+    samples="$(soxi -s rec.wav)"
+    [ "$samples" = 8000 ] || { echo "rec: expected 8000 samples, got $samples" >&2; cat rec.txt >&2; exit 1; }
+  - |
+    # A VOC file with 8 samples of 8-bit PCM and then a block of 4-bit ADPCM,
+    # which overflowed a buffer before 14.9.0 (CVE-2026-129264). The first
+    # ADPCM byte is one sample, the other 8191 are two each.
+    {
+      printf 'Creative Voice File\032\032\000\012\001\051\021'
+      printf '\011\024\000\000\100\037\000\000\010\001\000\000\000\000\000\000'
+      printf '\200\200\200\200\200\200\200\200'
+      printf '\011\014\040\000\100\037\000\000\004\001\001\000\000\000\000\000'
+      head -c 8192 /dev/zero | tr '\000' '\200'
+      printf '\000'
+    } > mixed.voc
+    sox -D mixed.voc -t s16 mixed.raw 2> voc.txt || { cat voc.txt >&2; exit 1; }
+    size="$(wc -c < mixed.raw)"
+    [ "$size" -eq 32782 ] || { echo "mixed.voc: expected 32782 bytes, got $size" >&2; cat voc.txt >&2; exit 1; }
+    # A playlist entry must not run a command.
+    echo '|touch pwned' > list.m3u
+    if sox list.m3u -n stat 2> playlist.txt; then echo 'sox accepted a command in a playlist' >&2; exit 1; fi
+    if [ -e pwned ]; then echo 'the playlist ran a command' >&2; exit 1; fi
+    grep -q 'not permitted in playlist' playlist.txt || { cat playlist.txt >&2; exit 1; }
+examples:
+  - title: Convert a WAV file to FLAC
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.wav output.flac
+  - title: Encode to Opus at a variable bit rate of about 96 kbit/s
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.wav -C -96 output.opus
+  - title: Normalize to -1 dBFS and resample to 16 kHz mono
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.flac output.wav norm -1 rate 16k channels 1
+  - title: Show the sample rate, channels, length and encoding of a file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint soxi ghcr.io/randomcontainers/sox-ng input.flac
+  - title: Draw a spectrogram as a PNG image
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.wav -n spectrogram -o spectrogram.png
+  - title: Measure EBU R 128 loudness
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.wav -n stat -e
+  - title: Convert an M4A file to FLAC through FFmpeg (default image)
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sox-ng input.m4a output.flac
+combos:
+  - with: [ffmpeg]
+    default: true
+    base: ffmpeg
+    summary: SoX_ng with FFmpeg, so sox can read AAC, M4A, MKV and other formats FFmpeg decodes.
+    test:
+      - |
+        run() { ffmpeg -hide_banner -loglevel error -y "$@"; }
+        freq() {
+          sox "$@" -n remix 1 stat 2> stat.txt || { cat stat.txt >&2; exit 1; }
+          got="$(sed -n 's/^Rough *frequency: *\([0-9-]*\)$/\1/p' stat.txt)"
+          if [ -z "$got" ] || [ "$got" -lt 980 ] || [ "$got" -gt 1020 ]; then
+            echo "$*: rough frequency $got, expected about 1000" >&2; cat stat.txt >&2; exit 1
+          fi
+        }
+        run -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=2 -c:a aac tone.m4a
+        # sox hands formats it cannot read itself to ffmpeg, by extension or with -t ffmpeg.
+        sox tone.m4a out.flac norm -1 rate 16k 2> convert.log || { cat convert.log >&2; exit 1; }
+        test "$(soxi -r out.flac)" = 16000 || { soxi out.flac >&2; exit 1; }
+        freq -t ffmpeg tone.m4a
+        # sox reads Opus itself, without FFmpeg.
+        run -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=2 -c:a libopus tone.opus
+        freq tone.opus
+      - |
+        run() { ffmpeg -hide_banner -loglevel error -y "$@"; }
+        run -f lavfi -i testsrc2=size=160x120:rate=10:duration=2 -f lavfi -i sine=frequency=440:sample_rate=44100:duration=2 \
+          -c:v libx264 -c:a flac -shortest clip.mkv
+        sox clip.mkv soundtrack.wav 2> mkv.log || { cat mkv.log >&2; exit 1; }
+        test "$(soxi -r soundtrack.wav)" = 44100 || { soxi soundtrack.wav >&2; exit 1; }
+        samples="$(soxi -s soundtrack.wav)"
+        [ "$samples" -ge 86000 ] && [ "$samples" -le 90000 ] || { echo "soundtrack: $samples samples" >&2; exit 1; }
+        # sox runs ffmpeg without a shell, so a file name cannot run commands.
+        run -f lavfi -i sine=frequency=1000:duration=1 -c:a aac tone.m4a
+        cp tone.m4a "a b'\$(touch pwned).m4a"
+        sox "a b'\$(touch pwned).m4a" quoted.wav 2> quoted.log || { cat quoted.log >&2; exit 1; }
+        if [ -e pwned ]; then echo 'a shell ran the file name' >&2; exit 1; fi
+        test -s quoted.wav || { cat quoted.log >&2; echo 'quoted.wav is empty' >&2; exit 1; }
